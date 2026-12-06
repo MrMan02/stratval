@@ -301,3 +301,143 @@ def min_track_record_length(
     z = stats.norm.ppf(1.0 - alpha)
     
     return float(v * (z / (sr - sr_star))**2)
+
+##############################################################################################################
+
+def _check_aligned(
+    rs : ReturnSeries,
+    benchmark : ReturnSeries
+) -> None:
+    """
+    The two series must cover the same dates, at the same frequency, with the same risk-free rate.
+    """
+    if rs.n_obs != benchmark.n_obs:
+        raise ValueError("rs and benchmark must have the same number of observations")
+    if rs.periods_per_year != benchmark.periods_per_year:
+        raise ValueError("rs and benchmark must have the same periods_per_year")
+    if rs.risk_free != benchmark.risk_free:
+        raise ValueError("rs and benchmark must have the same risk_free")
+
+def sharpe_difference_variance(
+    rs : ReturnSeries,
+    benchmark : ReturnSeries,
+    method : VarianceMethod = "hac",
+    lags : int | None = None,
+) -> float:
+    """
+    Asymptotic variance V of sqrt(T) (Delta_hat - Delta), Delta = SR_rs - SR_benchmark,
+    so that Var(Delta_hat) ~ V / T (Ledoit and Wolf, 2008, sec. 3.1).
+
+    - "iid_normal": 2 - 2 rho + (SR1^2 + SR2^2 - 2 SR1 SR2 rho^2) / 2 (Jobson-Korkie, Memmel)
+    - "iid":        grad' Gamma_0 grad on the stacked 4-vector of moments
+    - "hac":        grad' Sigma grad, Sigma by Newey-West with `lags` lags
+    """
+    _check_aligned(rs, benchmark)
+    
+    if method == "iid_normal":
+        sr1, sr2 = sharpe_ratio(rs), sharpe_ratio(benchmark)
+        rho = float(np.corrcoef(rs.values, benchmark.values)[0, 1])
+        v = 2.0 - 2.0 * rho + 0.5 * (sr1**2 + sr2**2 - 2.0 * sr1 * sr2 * rho**2)
+    else:
+        if method == "iid":
+            lags = 0
+        elif method != "hac":
+            raise ValueError("method must be 'iid_normal', 'iid' or 'hac'")
+        mu1, sigma2_1 = _moments(rs)
+        mu2, sigma2_2 = _moments(benchmark)
+        grad = np.concatenate((
+            _sharpe_gradient(mu1, sigma2_1, rs.risk_free),
+            -_sharpe_gradient(mu2, sigma2_2, benchmark.risk_free),
+        ))
+        phi = np.column_stack((_moment_vector(rs), _moment_vector(benchmark)))
+        v = float(grad @ long_run_covariance(phi, lags = lags) @ grad)
+    
+    if v <= 1e-12:
+        raise ValueError("the variance of the difference is zero: are rs and benchmark the same series?")
+    
+    return v
+
+@dataclass(frozen = True)
+class SharpeDifferenceResult:
+    """
+    Result of a test of H0: SR_rs - SR_benchmark = delta0 (Ledoit and Wolf, 2008, sec. 3.1).
+    """
+    
+    sr: float
+    sr_benchmark: float
+    delta: float
+    delta0: float
+    se: float
+    stat: float
+    p_value: float
+    ci: tuple[float, float]
+    alpha: float
+    alternative: str
+    method: str
+    lags: int | None
+    n_obs: int
+    
+    def to_dict(self) -> dict:
+        return asdict(self)
+    
+def sharpe_difference_test(
+    rs: ReturnSeries,
+    benchmark: ReturnSeries,
+    delta0: float = 0.0,
+    method: VarianceMethod = "hac",
+    alternative: Alternative = "greater",
+    alpha: float = 0.05,
+    lags: int | None = None
+) -> SharpeDifferenceResult:
+    """
+    Asymptotic test of H0: SR_rs - SR_benchmark vs delta0 and the matching (1 - alpha)
+    confidence interval for the difference (Ledoit and Wolf, 2008, sec. 3.1).
+
+    The interval is two-sided for "two-sided" and one-sided otherwise.
+    """
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be in (0, 1)")
+    if method == "hac" and lags is None:
+        lags = newey_west_lags(rs.n_obs)
+    elif method == "iid":
+        lags = 0
+    elif method == "iid_normal":
+        lags = None
+    
+    v = sharpe_difference_variance(rs, benchmark, method = method, lags = lags)
+    sr = float(sharpe_ratio(rs))
+    sr_benchmark = float(sharpe_ratio(benchmark))
+    delta = sr - sr_benchmark
+    se = float(np.sqrt(v/rs.n_obs))
+    z = (delta -delta0)/se
+    
+    if alternative == "two-sided":
+        p_value = 2.0*stats.norm.sf(np.abs(z))
+        z_crit = stats.norm.ppf(1.0 - alpha / 2.0)
+        ci = (delta - z_crit * se, delta + z_crit * se)
+    elif alternative == "greater":
+        p_value = stats.norm.sf(z)
+        z_crit = stats.norm.ppf(1.0 - alpha)
+        ci = (delta - z_crit * se, float("inf"))
+    elif alternative == "less":
+        p_value = stats.norm.cdf(z)
+        z_crit = stats.norm.ppf(alpha)
+        ci = (-float("inf"), delta - z_crit * se)
+    else:
+        raise ValueError("alternative must be 'two-sided', 'greater' or 'less'")
+ 
+    return SharpeDifferenceResult(
+        sr = sr,
+        sr_benchmark = sr_benchmark,
+        delta = delta,
+        delta0 = delta0,
+        se = se,
+        stat = float(z),
+        p_value = float(p_value),
+        ci = (float(ci[0]), float(ci[1])),
+        alpha = alpha,
+        alternative = alternative,
+        method = method,
+        lags = lags,
+        n_obs = rs.n_obs,
+    )

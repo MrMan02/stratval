@@ -16,9 +16,11 @@ from stratval.sharpe.sharpe import (
     _annualized_gradient,
     annualized_sharpe_variance,
     probabilistic_sharpe_ratio,
-    min_track_record_length
+    min_track_record_length,
+    sharpe_difference_variance,
+    sharpe_difference_test 
 )
-from stratval.utils import ReturnSeries
+from stratval.utils import ReturnSeries, long_run_covariance
 
 ##############################################################################################################
 
@@ -410,3 +412,170 @@ def test_mintrl_invalid_alpha_raises(alpha):
     rs = _skewed_returns()
     with pytest.raises(ValueError):
         min_track_record_length(rs, alpha=alpha)
+        
+##############################################################################################################
+
+def _pair_with_correlation(sr1, sr2, rho, n_obs):
+    # z1 = (+1, -1, +1, -1, ...), z2 = (+1, +1, -1, -1, ...): mean 0, population std 1, uncorrelated.
+    # So SR_hat1 = sr1, SR_hat2 = sr2 and the sample correlation is rho, exactly (n_obs multiple of 4).
+    t = np.arange(n_obs)
+    z1 = np.where(t % 2 == 0, 1.0, -1.0)
+    z2 = np.where(t % 4 < 2, 1.0, -1.0)
+    rs = ReturnSeries(sr1 + z1, periods_per_year=12)
+    benchmark = ReturnSeries(sr2 + rho * z1 + np.sqrt(1 - rho**2) * z2, periods_per_year=12)
+    return rs, benchmark
+
+
+def _correlated_normal_pair(rho, n_obs, seed):
+    rng = np.random.default_rng(seed)
+    cov = [[0.05**2, rho * 0.05 * 0.04], [rho * 0.05 * 0.04, 0.04**2]]
+    x = rng.multivariate_normal([0.010, 0.006], cov, size=n_obs)
+    return ReturnSeries(x[:, 0], periods_per_year=12), ReturnSeries(x[:, 1], periods_per_year=12)
+
+
+@pytest.mark.parametrize(
+    "sr1, sr2, rho, expected",
+    [(0.2, 0.125, 0.6, 0.8188125), (0.3, 0.1, 0.0, 2.05)],
+)
+def test_difference_iid_normal_by_hand(sr1, sr2, rho, expected):
+    rs, benchmark = _pair_with_correlation(sr1, sr2, rho, n_obs=40)
+    assert sharpe_difference_variance(rs, benchmark, method="iid_normal") == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("method", ["iid_normal", "iid", "hac"])
+def test_difference_variance_is_symmetric(method):
+    rs, benchmark = _correlated_normal_pair(0.7, 500, seed=10)
+    assert sharpe_difference_variance(rs, benchmark, method=method) == pytest.approx(
+        sharpe_difference_variance(benchmark, rs, method=method)
+    )
+
+
+def test_difference_hac_with_zero_lags_equals_iid():
+    rs, benchmark = _correlated_normal_pair(0.7, 300, seed=11)
+    assert sharpe_difference_variance(rs, benchmark, method="hac", lags=0) == pytest.approx(
+        sharpe_difference_variance(rs, benchmark, method="iid")
+    )
+
+
+def test_difference_methods_agree_on_long_normal_sample():
+    rs, benchmark = _correlated_normal_pair(0.7, 100_000, seed=12)
+    v_normal = sharpe_difference_variance(rs, benchmark, method="iid_normal")
+    assert sharpe_difference_variance(rs, benchmark, method="iid") == pytest.approx(v_normal, rel=0.03)
+    assert sharpe_difference_variance(rs, benchmark, method="hac") == pytest.approx(v_normal, rel=0.05)
+
+
+def test_difference_of_independent_series_adds_variances():
+    rs, benchmark = _correlated_normal_pair(0.0, 100_000, seed=13)
+    total = sharpe_variance(rs, method="iid") + sharpe_variance(benchmark, method="iid")
+    assert sharpe_difference_variance(rs, benchmark, method="iid") == pytest.approx(total, rel=0.03)
+
+
+def test_difference_matches_ledoit_wolf_uncentered_formula():
+    # LW work with v = (mu1, mu2, E[r1^2], E[r2^2]); the delta method gives the same variance.
+    rs, benchmark = _correlated_normal_pair(0.7, 400, seed=14)
+    r1, r2 = rs.values, benchmark.values
+    a, b, c, d = r1.mean(), r2.mean(), np.mean(r1**2), np.mean(r2**2)
+    grad = np.array([
+        c / (c - a**2) ** 1.5,
+        -d / (d - b**2) ** 1.5,
+        -a / (2 * (c - a**2) ** 1.5),
+        b / (2 * (d - b**2) ** 1.5),
+    ])
+    y = np.column_stack((r1 - a, r2 - b, r1**2 - c, r2**2 - d))
+    psi = long_run_covariance(y, lags=4)
+    assert sharpe_difference_variance(rs, benchmark, method="hac", lags=4) == pytest.approx(grad @ psi @ grad)
+
+
+def test_difference_of_identical_series_raises():
+    rs, _ = _correlated_normal_pair(0.5, 200, seed=15)
+    for method in ["iid_normal", "iid", "hac"]:
+        with pytest.raises(ValueError):
+            sharpe_difference_variance(rs, rs, method=method)
+
+
+@pytest.mark.parametrize(
+    "benchmark",
+    [
+        ReturnSeries(np.linspace(-0.01, 0.02, 99), periods_per_year=12),
+        ReturnSeries(np.linspace(-0.01, 0.02, 100), periods_per_year=252),
+        ReturnSeries(np.linspace(-0.01, 0.02, 100), periods_per_year=12, risk_free=0.001),
+    ],
+)
+def test_difference_misaligned_series_raise(benchmark):
+    rs = ReturnSeries(np.random.default_rng(16).normal(0.01, 0.05, 100), periods_per_year=12)
+    with pytest.raises(ValueError):
+        sharpe_difference_variance(rs, benchmark)
+
+
+def test_difference_unknown_method_raises():
+    rs, benchmark = _correlated_normal_pair(0.5, 100, seed=17)
+    with pytest.raises(ValueError):
+        sharpe_difference_variance(rs, benchmark, method="bootstrap")
+        
+def test_difference_test_by_hand():
+    # V = 0.8188125, T = 40: se = sqrt(V / 40), z = 0.075 / se
+    rs, benchmark = _pair_with_correlation(0.2, 0.125, 0.6, n_obs=40)
+    res = sharpe_difference_test(rs, benchmark, method="iid_normal", alternative="two-sided")
+    se = np.sqrt(0.8188125 / 40)
+    assert res.delta == pytest.approx(0.075)
+    assert res.se == pytest.approx(se)
+    assert res.stat == pytest.approx(0.075 / se)
+    assert res.p_value == pytest.approx(2 * stats.norm.sf(0.075 / se))
+
+
+@pytest.mark.parametrize("method", ["iid_normal", "iid", "hac"])
+def test_difference_test_swapping_series_flips_the_sign(method):
+    rs, benchmark = _correlated_normal_pair(0.7, 500, seed=20)
+    a = sharpe_difference_test(rs, benchmark, method=method, alternative="greater")
+    b = sharpe_difference_test(benchmark, rs, method=method, alternative="less")
+    assert b.delta == pytest.approx(-a.delta)
+    assert b.stat == pytest.approx(-a.stat)
+    assert b.se == pytest.approx(a.se)
+    assert b.p_value == pytest.approx(a.p_value)
+
+
+@pytest.mark.parametrize("alternative", ["two-sided", "greater", "less"])
+def test_difference_ci_is_dual_to_test(alternative):
+    # delta0 on the CI boundary gives p_value = alpha (two-sided: alpha at either end)
+    rs, benchmark = _correlated_normal_pair(0.7, 500, seed=21)
+    res = sharpe_difference_test(rs, benchmark, alternative=alternative, alpha=0.1)
+    lo, hi = res.ci
+    boundary = hi if alternative == "less" else lo
+    at_boundary = sharpe_difference_test(rs, benchmark, delta0=boundary, alternative=alternative, alpha=0.1)
+    assert at_boundary.p_value == pytest.approx(0.1)
+
+
+def test_difference_one_sided_p_values_add_up():
+    rs, benchmark = _correlated_normal_pair(0.7, 500, seed=22)
+    greater = sharpe_difference_test(rs, benchmark, alternative="greater")
+    less = sharpe_difference_test(rs, benchmark, alternative="less")
+    two = sharpe_difference_test(rs, benchmark, alternative="two-sided")
+    assert greater.p_value + less.p_value == pytest.approx(1.0)
+    assert two.p_value == pytest.approx(2 * min(greater.p_value, less.p_value))
+
+
+def test_difference_test_se_matches_variance():
+    rs, benchmark = _correlated_normal_pair(0.7, 500, seed=23)
+    res = sharpe_difference_test(rs, benchmark, method="hac", lags=3)
+    assert res.se == pytest.approx(np.sqrt(sharpe_difference_variance(rs, benchmark, "hac", 3) / 500))
+
+
+def test_difference_result_records_settings():
+    rs, benchmark = _correlated_normal_pair(0.7, 300, seed=24)
+    res = sharpe_difference_test(rs, benchmark, delta0=0.01, method="hac", alternative="less", alpha=0.1)
+    assert (res.delta0, res.method, res.alternative, res.alpha) == (0.01, "hac", "less", 0.1)
+    assert res.lags == newey_west_lags(300)
+    assert res.n_obs == 300
+    assert res.sr == pytest.approx(sharpe_ratio(rs))
+    assert res.sr_benchmark == pytest.approx(sharpe_ratio(benchmark))
+    assert res.to_dict()["delta"] == res.delta
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"alpha": 0.0}, {"alpha": 1.0}, {"alternative": "bigger"}, {"method": "bootstrap"}],
+)
+def test_difference_test_invalid_arguments_raise(kwargs):
+    rs, benchmark = _correlated_normal_pair(0.5, 100, seed=25)
+    with pytest.raises(ValueError):
+        sharpe_difference_test(rs, benchmark, **kwargs)
