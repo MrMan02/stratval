@@ -25,8 +25,18 @@ git clone https://github.com/MrMan02/stratval.git
 cd stratval
 py -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -e ".[dev]"
 ```
+
+`-e` (editable) installs the package as a link to your clone, so edits to the code take effect without reinstalling. `[dev]` adds `pytest` and `ipykernel`. `pip install -r requirements.txt` does the same thing.
+
+To use the library from another project, without cloning, install it straight from GitHub (you need access to the repository):
+
+```powershell
+pip install git+https://github.com/MrMan02/stratval.git
+```
+
+Then `from stratval.sharpe.sharpe import sharpe_test` works from any directory.
 
 Run the tests with `pytest`. The usage notebooks in `notebooks/` need `ipykernel` (included in `requirements.txt`) to run in VSCode or Jupyter.
 
